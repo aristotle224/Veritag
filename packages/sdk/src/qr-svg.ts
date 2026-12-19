@@ -1,4 +1,5 @@
 import { Buffer } from "buffer";
+import { VeritagError } from "./errors.js";
 
 export interface QrSvgOptions {
   size?: number;
@@ -6,6 +7,40 @@ export interface QrSvgOptions {
   darkColor?: string;
   lightColor?: string;
   label?: string;
+  caption?: string;
+  rounded?: boolean;
+}
+
+export interface QrZplOptions {
+  /** Magnification factor (1..10, default 5) */
+  magnification?: number;
+  /** ZPL error correction level ('H' | 'Q' | 'M' | 'L', default 'M') */
+  errorCorrection?: "H" | "Q" | "M" | "L";
+  /** X origin in dots (default 50) */
+  x?: number;
+  /** Y origin in dots (default 50) */
+  y?: number;
+  /** Optional human-readable caption printed below the QR code */
+  caption?: string;
+  /** Label width in dots (^PW) */
+  labelWidth?: number;
+  /** Label length in dots (^LL) */
+  labelLength?: number;
+}
+
+export interface QrLabelSheetItem {
+  payload: string;
+  caption?: string;
+  label?: string;
+}
+
+export interface QrLabelSheetLayout {
+  columns?: number;
+  cellWidth?: number;
+  cellHeight?: number;
+  gap?: number;
+  padding?: number;
+  qrOptions?: Omit<QrSvgOptions, "caption" | "label" | "size">;
 }
 
 interface VersionSpec {
@@ -345,33 +380,57 @@ function escapeXml(str: string): string {
  * Generates a self-contained SVG string for a QR code encoding `payload`.
  */
 export function generateQrSvg(payload: string, options: QrSvgOptions = {}): string {
-  const matrix = encodeQrMatrix(payload);
-  const moduleCount = matrix.length;
   const margin = options.margin ?? 2;
   const size = options.size ?? 256;
-  const darkColor = options.darkColor ?? "#0f172a";
-  const lightColor = options.lightColor ?? "#ffffff";
-  const viewBoxSize = moduleCount + margin * 2;
+  if (!Number.isFinite(margin) || margin < 0) {
+    throw new VeritagError("QR margin must be a non-negative finite number", "INVALID_QR_OPTIONS");
+  }
+  if (!Number.isFinite(size) || size <= 0) {
+    throw new VeritagError("QR size must be a positive finite number", "INVALID_QR_OPTIONS");
+  }
+
+  const matrix = encodeQrMatrix(payload);
+  const moduleCount = matrix.length;
+  const darkColor = escapeXml(options.darkColor ?? "#0f172a");
+  const lightColor = escapeXml(options.lightColor ?? "#ffffff");
+  const viewBoxWidth = moduleCount + margin * 2;
+  const hasCaption = typeof options.caption === "string" && options.caption.length > 0;
+  const captionUnits = hasCaption ? Math.max(4, Math.ceil(viewBoxWidth * 0.14)) : 0;
+  const viewBoxHeight = viewBoxWidth + captionUnits;
+  const svgHeight = hasCaption ? Math.round(size * (viewBoxHeight / viewBoxWidth)) : size;
 
   let pathData = "";
+  const rCorner = 0.25;
   for (let r = 0; r < moduleCount; r++) {
     const row = matrix[r];
     if (!row) continue;
     for (let c = 0; c < moduleCount; c++) {
       if (row[c]) {
-        pathData += `M${c + margin},${r + margin}h1v1h-1z`;
+        const x = c + margin;
+        const y = r + margin;
+        if (options.rounded) {
+          const span = 1 - 2 * rCorner;
+          pathData += `M${x + rCorner},${y}h${span}a${rCorner},${rCorner} 0 0 1 ${rCorner},${rCorner}v${span}a${rCorner},${rCorner} 0 0 1 -${rCorner},${rCorner}h-${span}a${rCorner},${rCorner} 0 0 1 -${rCorner},-${rCorner}v-${span}a${rCorner},${rCorner} 0 0 1 ${rCorner},-${rCorner}z`;
+        } else {
+          pathData += `M${x},${y}h1v1h-1z`;
+        }
       }
     }
   }
 
   const escapedPayload = escapeXml(payload);
   const titleTag = options.label ? `<title>${escapeXml(options.label)}</title>` : "";
+  const shapeAttr = options.rounded ? "" : ` shape-rendering="crispEdges"`;
+  const captionTag = hasCaption
+    ? `<text x="${viewBoxWidth / 2}" y="${viewBoxWidth + captionUnits * 0.65}" text-anchor="middle" font-family="monospace" font-size="${(captionUnits * 0.52).toFixed(2)}" fill="${darkColor}">${escapeXml(options.caption!)}</text>`
+    : "";
 
   return [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${viewBoxSize} ${viewBoxSize}" width="${size}" height="${size}" shape-rendering="crispEdges" role="img" data-qr-payload="${escapedPayload}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${viewBoxWidth} ${viewBoxHeight}" width="${size}" height="${svgHeight}"${shapeAttr} role="img" data-qr-payload="${escapedPayload}">`,
     titleTag,
     `<rect width="100%" height="100%" fill="${lightColor}"/>`,
     `<path d="${pathData}" fill="${darkColor}"/>`,
+    captionTag,
     `</svg>`,
   ]
     .filter(Boolean)
@@ -384,4 +443,98 @@ export function generateQrSvg(payload: string, options: QrSvgOptions = {}): stri
 export function generateQrDataUrl(payload: string, options: QrSvgOptions = {}): string {
   const svg = generateQrSvg(payload, options);
   return `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
+}
+
+function sanitizeZplFieldData(value: string): string {
+  // Strip control characters and ZPL command prefixes (^ and ~) to prevent command injection
+  return value.replace(/[\r\n\x00-\x1f\x7f^~]/g, "");
+}
+
+/**
+ * Generates Zebra Programming Language (ZPL) commands (`^XA...^BQN...^XZ`) for thermal label printers.
+ */
+export function generateQrZpl(payload: string, options: QrZplOptions = {}): string {
+  const magnification = options.magnification ?? 5;
+  if (!Number.isInteger(magnification) || magnification < 1 || magnification > 10) {
+    throw new VeritagError("ZPL magnification must be an integer between 1 and 10", "INVALID_ZPL_OPTIONS");
+  }
+
+  const errorCorrection = options.errorCorrection ?? "M";
+  const x = options.x ?? 50;
+  const y = options.y ?? 50;
+  if (!Number.isFinite(x) || x < 0 || !Number.isFinite(y) || y < 0) {
+    throw new VeritagError("ZPL coordinates x and y must be non-negative finite numbers", "INVALID_ZPL_OPTIONS");
+  }
+
+  const lines: string[] = ["^XA"];
+  if (options.labelWidth !== undefined) {
+    lines.push(`^PW${Math.round(options.labelWidth)}`);
+  }
+  if (options.labelLength !== undefined) {
+    lines.push(`^LL${Math.round(options.labelLength)}`);
+  }
+
+  const safePayload = sanitizeZplFieldData(payload);
+  lines.push(`^FO${Math.round(x)},${Math.round(y)}`);
+  lines.push(`^BQN,2,${magnification}`);
+  lines.push(`^FD${errorCorrection}A,${safePayload}^FS`);
+
+  if (options.caption) {
+    const captionY = Math.round(y) + magnification * 35;
+    lines.push(`^FO${Math.round(x)},${captionY}^A0N,28,28^FD${sanitizeZplFieldData(options.caption)}^FS`);
+  }
+
+  lines.push("^XZ");
+  return lines.join("\n");
+}
+
+/**
+ * Generates a multi-up printable SVG label sheet containing multiple QR codes arranged in a grid.
+ */
+export function generateQrLabelSheetSvg(
+  items: QrLabelSheetItem[],
+  layout: QrLabelSheetLayout = {},
+): string {
+  const columns = layout.columns ?? 3;
+  const cellWidth = layout.cellWidth ?? 180;
+  const cellHeight = layout.cellHeight ?? 200;
+  const gap = layout.gap ?? 16;
+  const padding = layout.padding ?? 20;
+
+  if (!Number.isInteger(columns) || columns < 1) {
+    throw new VeritagError("Label sheet columns must be a positive integer", "INVALID_QR_OPTIONS");
+  }
+  if (!Number.isFinite(cellWidth) || cellWidth <= 0 || !Number.isFinite(cellHeight) || cellHeight <= 0) {
+    throw new VeritagError("Label sheet cellWidth and cellHeight must be positive numbers", "INVALID_QR_OPTIONS");
+  }
+
+  const rows = Math.max(1, Math.ceil(items.length / columns));
+  const sheetWidth = padding * 2 + columns * cellWidth + Math.max(0, columns - 1) * gap;
+  const sheetHeight = padding * 2 + rows * cellHeight + Math.max(0, rows - 1) * gap;
+  const qrSize = Math.min(cellWidth, cellHeight);
+
+  const cells = items.map((item, idx) => {
+    const col = idx % columns;
+    const row = Math.floor(idx / columns);
+    const x = padding + col * (cellWidth + gap);
+    const y = padding + row * (cellHeight + gap);
+    const innerSvg = generateQrSvg(item.payload, {
+      ...layout.qrOptions,
+      size: qrSize,
+      caption: item.caption,
+      label: item.label,
+    });
+    const positionedSvg = innerSvg.replace(
+      "<svg ",
+      `<svg x="${x}" y="${y}" `,
+    );
+    return `<g data-label-index="${idx}">${positionedSvg}</g>`;
+  });
+
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${sheetWidth} ${sheetHeight}" width="${sheetWidth}" height="${sheetHeight}">`,
+    `<rect width="100%" height="100%" fill="#ffffff"/>`,
+    ...cells,
+    `</svg>`,
+  ].join("");
 }
